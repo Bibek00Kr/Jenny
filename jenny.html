@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Jenny</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    :root {
+      --bg: #0f0f13;
+      --fg: #e9e9ee;
+      --muted: #a8acb8;
+      --accent: #ff4da3;
+      --card: #161820;
+      --ok: #44d18a;
+    }
+    body {
+      margin: 0; padding: 2rem; font-family: Inter, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+      background: radial-gradient(1200px 800px at 20% 0%, #171a22, #0e0f13 50%, #0a0b0e 100%);
+      color: var(--fg); display: grid; place-items: start center; gap: 1.25rem;
+    }
+    .wrap { width: min(860px, 92vw); }
+    h1 { margin: 0 0 .25rem; font-weight: 700; letter-spacing: .2px; }
+    .sub { color: var(--muted); margin: 0 0 1rem; }
+    .row { display: flex; align-items: center; gap: 1rem; flex-wrap: wrap; }
+    .btn {
+      appearance: none; border: none; padding: .9rem 1.1rem; border-radius: 10px; font-weight: 600;
+      background: var(--accent); color: white; cursor: pointer; transition: transform .08s ease, opacity .2s;
+    }
+    .btn:active { transform: scale(0.98); }
+    .badge { padding: .45rem .7rem; border-radius: 999px; background: #1e2230; color: var(--muted); font-size: .85rem; }
+    .ok { color: var(--ok); }
+    .card {
+      width: 100%; background: linear-gradient(180deg, rgba(255,255,255,.02), transparent), var(--card);
+      border: 1px solid rgba(255,255,255,.06); border-radius: 14px; padding: 1rem;
+    }
+    .log {
+      height: 300px; overflow: auto; white-space: pre-wrap; line-height: 1.35; font-size: .98rem;
+      scrollbar-width: thin; border-radius: 8px; padding: .75rem; background: #10121a; border: 1px solid rgba(255,255,255,.06);
+    }
+    .avatar {
+      width: 84px; height: 84px; border-radius: 50%; border: 2px solid rgba(255,255,255,.15);
+      animation: pulse 2.2s infinite ease-in-out; box-shadow: 0 0 0 0 rgba(255,77,163,.4);
+    }
+    @keyframes pulse {
+      0% { transform: scale(1); box-shadow: 0 0 0 0 rgba(255,77,163,.35); }
+      70% { transform: scale(1.06); box-shadow: 0 0 0 16px rgba(255,77,163,0); }
+      100% { transform: scale(1); box-shadow: 0 0 0 0 rgba(255,77,163,0); }
+    }
+    .status { font-size: .95rem; color: var(--muted); }
+    .pair { margin: .25rem 0; }
+    .label { color: var(--muted); font-size: .85rem; }
+    .value { color: var(--fg); }
+    .small { font-size: .85rem; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="row">
+      <img class="avatar" src="profile.jpg" alt="Jenny" />
+      <div>
+        <h1>Jenny</h1>
+        <div class="sub">Continuous listen → reply → speak → listen.</div>
+        <div class="row">
+          <button id="toggle" class="btn">Start continuous</button>
+          <span class="badge" id="micState">Mic: idle</span>
+          <span class="badge" id="speakState">Voice: idle</span>
+          <span class="badge">Model: Jenny</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="pair"><span class="label">Female voice chosen:</span> <span class="value" id="voiceName">Auto-selecting…</span></div>
+      <div class="pair"><span class="label">Language:</span> <span class="value" id="lang">en-IN (recognition)</span></div>
+      <div class="pair small">Tip: I pause listening while speaking to avoid feedback, then I auto-resume.</div>
+    </div>
+
+    <div class="card">
+      <div id="log" class="log" aria-live="polite"></div>
+      <div class="status" id="status"></div>
+    </div>
+  </div>
+
+  <script>
+    // ----- Config -----
+    const OLLAMA_CHAT_URL = "http://localhost:11434/api/chat";
+    const MODEL = "llama2-uncensored";
+    const RECO_LANG = "en-IN"; // good for India; change to 'en-US' if you prefer
+    const MAX_TURNS = 40;
+    const SYSTEM_PERSONA = `
+You are Jenny, a female voice assistant.
+Style: witty, playful, helpful, and a bit sassy.
+You can handle a wide range of topics, but keep it light and fun.
+update: DO NOT REPEAT SAME STORY OR LINE.`.trim();
+
+    // ----- UI helpers -----
+    const $ = (id) => document.getElementById(id);
+    const logEl = $("log");
+    const statusEl = $("status");
+    const micStateEl = $("micState");
+    const speakStateEl = $("speakState");
+    const toggleBtn = $("toggle");
+    const voiceNameEl = $("voiceName");
+    const langEl = $("lang");
+
+    function log(line, role="sys") {
+      const prefix = role === "user" ? "You" : role === "asst" ? "Jenny" : "•";
+      logEl.textContent += `${prefix}: ${line}\n`;
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+    function setMicState(t) { micStateEl.textContent = `Mic: ${t}`; }
+    function setSpeakState(t) { speakStateEl.textContent = `Voice: ${t}`; }
+    function setStatus(t) { statusEl.textContent = t || ""; }
+
+    // ----- Speech recognition -----
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) {
+      alert("SpeechRecognition not supported in this browser. Try Chrome on desktop.");
+    }
+    const rec = SR ? new SR() : null;
+    if (rec) {
+      rec.lang = RECO_LANG;
+      rec.continuous = false; // we auto-restart to keep final results clean
+      rec.interimResults = false;
+    }
+
+    // ----- Speech synthesis voice selection -----
+    let chosenVoice = null;
+    function chooseFemaleVoice() {
+      const voices = speechSynthesis.getVoices();
+      const preferredOrder = [
+        // Windows / Edge / Chrome
+        "Microsoft Heera - English (India)",
+        "Microsoft Zira - English (United States)",
+        "Microsoft Aria Online (Natural) - English (United States)",
+        // Chrome voices
+        "Google UK English Female",
+        "Google US English",
+        // macOS
+        "Samantha",
+        "Victoria",
+        "Karen",
+        // Any clearly female voice names
+      ];
+      // Try preferred list
+      for (const name of preferredOrder) {
+        const v = voices.find(v => v.name === name);
+        if (v) return v;
+      }
+      // Try anything that looks female
+      const femaleGuess = voices.find(v =>
+        /female|zira|samantha|victoria|karen|heera|aria/i.test(v.name)
+      );
+      if (femaleGuess) return femaleGuess;
+      // Fallback: any English voice
+      const en = voices.find(v => /en-/i.test(v.lang)) || voices[0] || null;
+      return en;
+    }
+    function updateVoice() {
+      chosenVoice = chooseFemaleVoice();
+      voiceNameEl.textContent = chosenVoice ? `${chosenVoice.name} (${chosenVoice.lang})` : "Default";
+    }
+    speechSynthesis.onvoiceschanged = updateVoice;
+    if (speechSynthesis.getVoices().length) updateVoice();
+
+    // ----- Conversation state -----
+    let history = [{ role: "system", content: SYSTEM_PERSONA }];
+    function trimHistory() {
+      // Keep system + last MAX_TURNS*2 messages
+      const sys = history[0];
+      const rest = history.slice(1);
+      const keep = rest.slice(-MAX_TURNS * 2);
+      history = [sys, ...keep];
+    }
+
+    // ----- Control flags -----
+    let loopOn = false;
+    let isSpeaking = false;
+
+    // ----- Start/Stop -----
+    toggleBtn.addEventListener("click", () => {
+      if (!loopOn) startLoop();
+      else stopLoop();
+    });
+
+    function startLoop() {
+      loopOn = true;
+      toggleBtn.textContent = "Stop";
+      log("Continuous mode started.");
+      startListening();
+    }
+    function stopLoop() {
+      loopOn = false;
+      toggleBtn.textContent = "Start continuous";
+      rec && rec.abort();
+      speechSynthesis.cancel();
+      setMicState("idle");
+      setSpeakState("idle");
+      setStatus("");
+      log("Stopped.");
+    }
+
+    // ----- Listen -----
+    function startListening() {
+      if (!rec || !loopOn || isSpeaking) return;
+      try {
+        rec.start();
+        setMicState("listening…");
+        setStatus("Listening…");
+      } catch (e) {
+        // Ignore "already started" errors
+      }
+    }
+
+    if (rec) {
+      rec.onresult = async (evt) => {
+        const text = (evt.results?.[0]?.[0]?.transcript || "").trim();
+        if (!text) return;
+        setMicState("processing…");
+        setStatus("Thinking…");
+        log(text, "user");
+
+        history.push({ role: "user", content: text });
+        trimHistory();
+        const reply = await generateFromOllama(history);
+        if (reply) {
+          history.push({ role: "assistant", content: reply });
+          trimHistory();
+          log(reply, "asst");
+          await speak(reply);
+        } else {
+          log("No response from model.", "sys");
+        }
+      };
+
+      rec.onerror = (e) => {
+        setMicState(`error`);
+        setStatus(`Mic error: ${e.error || "unknown"}`);
+        if (loopOn && !isSpeaking) setTimeout(startListening, 500);
+      };
+
+      rec.onend = () => {
+        setMicState("idle");
+        if (loopOn && !isSpeaking) setTimeout(startListening, 180);
+      };
+    }
+
+    // ----- Generate (Ollama streaming) -----
+    async function generateFromOllama(msgs) {
+      try {
+        const res = await fetch(OLLAMA_CHAT_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            model: MODEL,
+            messages: msgs,
+            stream: true,
+            options: {
+              temperature: 0.7,
+              top_p: 0.9
+            }
+          })
+        });
+        if (!res.ok || !res.body) {
+          setStatus("Model request failed.");
+          return "";
+        }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let reply = "";
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() || ""; // keep partial line
+
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            // Ollama streams JSON per line
+            try {
+              const obj = JSON.parse(trimmed);
+              if (obj.message && obj.message.content) {
+                reply += obj.message.content;
+                setStatus("Speaking soon…");
+              }
+              if (obj.done) {
+                buffer = "";
+              }
+            } catch {
+              // ignore parse errors for partials
+            }
+          }
+        }
+        return reply.trim();
+      } catch (err) {
+        setStatus("Connection error to Ollama.");
+        return "";
+      }
+    }
+
+    // ----- Speak -----
+    function speak(text) {
+      return new Promise((resolve) => {
+        const utter = new SpeechSynthesisUtterance(text);
+        utter.voice = chosenVoice || null;
+        utter.rate = 1.03;   // crisp but natural
+        utter.pitch = 1.05;  // feminine brightness
+        utter.volume = 1.0;
+
+        utter.onstart = () => {
+          isSpeaking = true;
+          setSpeakState("speaking…");
+          setStatus("Speaking…");
+          try { rec && rec.abort(); } catch {}
+        };
+        utter.onend = () => {
+          isSpeaking = false;
+          setSpeakState("idle");
+          setStatus("");
+          if (loopOn) setTimeout(startListening, 150);
+          resolve();
+        };
+        utter.onerror = () => {
+          isSpeaking = false;
+          setSpeakState("error");
+          resolve();
+        };
+
+        // If voices not ready yet, try once more shortly
+        if (!utter.voice && !speechSynthesis.getVoices().length) {
+          setTimeout(() => speechSynthesis.speak(utter), 150);
+        } else {
+          speechSynthesis.speak(utter);
+        }
+      });
+    }
+
+    // ----- Kick voice init so browsers populate voices -----
+    window.addEventListener("load", () => {
+      speechSynthesis.getVoices();
+      updateVoice();
+      langEl.textContent = `${RECO_LANG} (recognition)`;
+    });
+  </script>
+</body>
+</html>
